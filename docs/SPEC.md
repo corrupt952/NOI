@@ -38,7 +38,7 @@ All multi-byte integers are **little-endian**.
 +---------------------------------------------------------------+
 ```
 
-> **Decoder Read-Ahead**: The bit reader loads 8 bytes at a time, so a stream may be read up to 8 bytes past its last byte; the 16-byte trailer covers this for valid files. The reference decoder never reads beyond `src_len`, even for damaged input: it returns `-8` when a directory offset points outside the payload or when a tile's last stream would start beyond the format's maximum tile size, and it copies tiles near the end of the input into a zero-padded buffer before decoding, so callers can pass exactly-sized buffers.
+> **Decoder Read-Ahead**: The bit reader loads 8 bytes at a time, so a stream may be read up to 8 bytes past its last byte; the 16-byte trailer covers this for valid files. The reference decoder never reads beyond `src_len`, even for damaged input: it returns `-8` when a directory offset points outside the payload, when an `RGBA8` mode tag is unknown (`> 0x03`), or when a tile's last stream would start beyond the format's maximum tile size. Each decoded symbol consumes at most 88 bits (`8` prefix + `65` Exp-Golomb + `15` coset), giving `705` bytes per `8 × 8` block and per-mode worst-case read windows of `6,924` B (`Gray8`), `8,972` B (`Gray16`), `19,480` B (`RGB8`), `21,528` B (`NOI_TILE_WINDOW`, `RGBA8` `OPAQUE`/`CONST_A`/`VAR_A`), `5` B (`RGBA8` `SOLID_A`), and `1` B (unknown `RGBA8` tag). Tiles with fewer remaining input bytes than their mode's read window are decoded from a zero-padded tail buffer (shared per frame across consecutive tail tiles), so callers can pass exact-sized buffers.
 
 ### 2.1 File Header (16 bytes)
 
@@ -72,9 +72,9 @@ Boundary tiles use edge-replication padding (right edge replicated horizontally,
 
 - **`Gray8` / `Gray16`**: Single plane encoded with MED + $\mathrm{Mod}\text{-}2^B$ wrap + `8 × 8` Centered Coset Split.
 - **`RGB8`**: `YCoCg-3` transform followed by 3 sequential planes (`Y`, `Co`, `Cg`).
-- **`RGBA8`**: Starts with a 1-byte alpha mode tag:
+- **`RGBA8`**: Starts with a 1-byte alpha mode tag (tags `> 0x03` are invalid and rejected with `-8`):
   - `0x00` (`NOI_RGBA_OPAQUE`): All `A == 255`; followed by `RGB8` tile body.
-  - `0x01` (`NOI_RGBA_VAR_A`): Variable alpha; followed by 8-bit alpha plane, then `RGB8` tile body.
+  - `0x01` (`NOI_RGBA_VAR_A`): Variable alpha; followed by 6-byte anchors (`Y`, `Co`, `Cg`, `A`), 6-byte stream lengths (`len_Y`, `len_Co`, `len_Cg`), and 4 sequential single-stream planes in order `Y`, `Co`, `Cg`, then `A`.
   - `0x02` (`NOI_RGBA_CONST_A`): Constant alpha `A_const`; followed by 1 byte `A_const`, then `RGB8` tile body.
   - `0x03` (`NOI_RGBA_SOLID_A`): Uniform `(R, G, B, A)` tile with `A ∉ {0, 255}`; followed by 4 bytes `[R, G, B, A]`.
 
@@ -95,6 +95,22 @@ Boundary tiles use edge-replication padding (right edge replicated horizontally,
 - `size_t noi_encode(const void *pixels, const noi_desc_t *desc, void *dst, size_t dst_cap)`
 - `int noi_decode(const void *src, size_t src_len, void *dst, size_t dst_cap, noi_desc_t *out_desc)`
 - `int noi_decode_crop(const void *src, size_t src_len, uint32_t cx, uint32_t cy, uint32_t cw, uint32_t ch, void *dst, size_t dst_cap)`
+
+### 4.1 Decoder Return Codes
+
+| Code | `noi_read_header` | `noi_decode` | `noi_decode_crop` |
+| :---: | :--- | :--- | :--- |
+| `0` | Success | Success | Success |
+| `-1` | `NULL` argument or `src_len < 16` | From `noi_read_header` | From `noi_read_header` |
+| `-2` | Invalid magic (not `"NOI1"`) | From `noi_read_header` | From `noi_read_header` |
+| `-3` | Invalid `width`/`height` (`∉ 1..65535`) or `format` | From `noi_read_header` | From `noi_read_header` |
+| `-4` | — | `dst == NULL` | `dst == NULL`, `cw == 0`, or `ch == 0` |
+| `-5` | — | Output size overflow or `dst_cap` too small | Crop rectangle out of bounds |
+| `-6` | — | Truncated directory/trailer (`src_len` too small) | Crop size overflow or `dst_cap` too small |
+| `-7` | — | — | Truncated directory/trailer (`src_len` too small) |
+| `-8` | — | Damaged directory offset, unknown `RGBA8` mode, or stream start `> max_tile` | Damaged directory offset, unknown `RGBA8` mode, or stream start `> max_tile` |
+
+On any error return, `dst` contents are unspecified (tiles decoded before a `-8` failure may already have been written to `dst`), and `out_desc` in `noi_decode` is left unmodified.
 
 ---
 
