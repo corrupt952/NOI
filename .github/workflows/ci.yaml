@@ -1,0 +1,148 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  static-analysis:
+    name: Static Analysis (cppcheck)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install cppcheck
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends cppcheck
+      - name: Run cppcheck
+        run: >
+          cppcheck --enable=warning,performance,portability
+          --error-exitcode=1 --inline-suppr --std=c11 --check-level=exhaustive
+          -I include include/ src/
+
+  test-unix:
+    name: Test Unix (${{ matrix.os }} / ${{ matrix.cc }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-26
+            cc: clang
+          - os: ubuntu-26.04
+            cc: gcc
+          - os: ubuntu-26.04
+            cc: clang
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build CLI & run unit tests
+        env:
+          CC_BIN: ${{ matrix.cc }}
+        run: make CC="$CC_BIN" all test
+      - name: Run ASan + UBSan suite
+        env:
+          CC_BIN: ${{ matrix.cc }}
+        run: make CC="$CC_BIN" test-san
+      - name: Verify big-endian rejection
+        if: ${{ matrix.cc == 'clang' }}
+        run: |
+          if clang -std=c11 -Iinclude -D__ARM_BIG_ENDIAN -fsyntax-only tests/test_noi.c 2> endian.log; then
+            exit 1
+          fi
+          grep -q 'requires a little-endian target' endian.log
+      - name: Run CLI tests
+        env:
+          CC_BIN: ${{ matrix.cc }}
+        run: make CC="$CC_BIN" test-cli
+      - name: Verify C++11 single-header compatibility
+        run: |
+          c++ -std=c++11 -O2 -Wall -Wextra -Wpedantic -Iinclude -x c++ - -o build/test_noi_cpp11 << 'EOF'
+          #define NOI_IMPLEMENTATION
+          #include "noi.h"
+          #include <cassert>
+          #include <cstring>
+          #include <vector>
+
+          int main() {
+              const uint32_t w = 64, h = 64;
+              std::vector<uint8_t> raw(w * h * 3);
+              for (size_t i = 0; i < raw.size(); i++) raw[i] = static_cast<uint8_t>((i * 7) & 0xFF);
+              noi_desc_t desc = {w, h, NOI_FMT_RGB8, 0};
+              size_t cap = noi_max_compressed_size(w, h, NOI_FMT_RGB8);
+              std::vector<uint8_t> comp(cap);
+              size_t sz = noi_encode(raw.data(), &desc, comp.data(), cap);
+              assert(sz > 0);
+              noi_desc_t hdr;
+              assert(noi_read_header(comp.data(), sz, &hdr) == 0);
+              assert(hdr.width == w && hdr.height == h && hdr.format == NOI_FMT_RGB8);
+              std::vector<uint8_t> dec(w * h * 3, 0);
+              assert(noi_decode(comp.data(), sz, dec.data(), dec.size(), nullptr) == 0);
+              assert(std::memcmp(raw.data(), dec.data(), raw.size()) == 0);
+              return 0;
+          }
+          EOF
+          ./build/test_noi_cpp11
+
+  test-i386:
+    name: Test 32-bit x86
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install multilib
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends gcc-multilib
+      - name: Build and test with 32-bit size_t
+        run: |
+          gcc -m32 -O2 -std=c11 -Wall -Wextra -Werror -Iinclude tests/test_noi.c -o test_noi_i386
+          ./test_noi_i386
+
+  test-cmake:
+    name: Test CMake (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-26, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release
+      - name: Build
+        run: cmake --build build --config Release
+      - name: Test
+        run: ctest --test-dir build --output-on-failure -C Release
+      - name: Build and test with ClangCL
+        if: ${{ matrix.os == 'windows-2025' }}
+        run: |
+          cmake -S . -B build-clang -A x64 -T ClangCL
+          cmake --build build-clang --config Release
+          ctest --test-dir build-clang -C Release --output-on-failure
