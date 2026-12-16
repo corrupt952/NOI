@@ -602,6 +602,427 @@ static int test_last_tile(noi_format_t fmt, int pattern) {
     return 0;
 }
 
+static void test_dim_limits(void) {
+    static const uint32_t bad_dims[] = {
+        65536u, 65537u, 100000u, 0x7FFFFFFFu, 0x80000000u,
+        0xFFFFFFE1u, 0xFFFFFFF0u, 0xFFFFFFFEu, 0xFFFFFFFFu
+    };
+    uint8_t px[16] = {0};
+    uint8_t dst[64] = {0};
+    uint8_t hdr[64];
+    memset(hdr, 0, sizeof(hdr));
+    memcpy(hdr, "NOI1", 4);
+    hdr[12] = NOI_FMT_RGB8;
+
+    for (size_t i = 0; i < sizeof(bad_dims) / sizeof(bad_dims[0]); i++) {
+        uint32_t d = bad_dims[i];
+        CHECK(noi_max_compressed_size(d, 1u, NOI_FMT_GRAY8) == 0u);
+        CHECK(noi_max_compressed_size(1u, d, NOI_FMT_GRAY16) == 0u);
+        CHECK(noi_max_compressed_size(d, d, NOI_FMT_RGB8) == 0u);
+        CHECK(noi_max_compressed_size(d, d, NOI_FMT_RGBA8) == 0u);
+
+        noi_desc_t dw = {d, 1u, NOI_FMT_RGB8, 0};
+        noi_desc_t dh = {1u, d, NOI_FMT_RGB8, 0};
+        CHECK(noi_encode(px, &dw, dst, sizeof(dst)) == 0u);
+        CHECK(noi_encode(px, &dh, dst, sizeof(dst)) == 0u);
+
+        noi_put_u32(hdr + 4, d);
+        noi_put_u32(hdr + 8, 1u);
+        check_header_error(hdr, sizeof(hdr), -3);
+
+        noi_put_u32(hdr + 4, 1u);
+        noi_put_u32(hdr + 8, d);
+        check_header_error(hdr, sizeof(hdr), -3);
+    }
+
+    CHECK(noi_max_compressed_size(65535u, 1u, NOI_FMT_GRAY8) > 0u);
+    CHECK(noi_max_compressed_size(1u, 65535u, NOI_FMT_GRAY8) > 0u);
+    noi_put_u32(hdr + 4, 65535u);
+    noi_put_u32(hdr + 8, 65535u);
+    noi_desc_t out;
+    CHECK(noi_read_header(hdr, sizeof(hdr), &out) == 0);
+    CHECK(out.width == 65535u && out.height == 65535u);
+}
+
+static void test_ub_extremes(void) {
+    /* Exhaustive check of noi_floor_div3 over all int16_t values */
+    for (int32_t x = -32768; x <= 32767; x++) {
+        int64_t q = (int64_t)x / 3;
+        int64_t r = (int64_t)x % 3;
+        int32_t expected = (int32_t)(q - (r < 0 ? 1 : 0));
+        CHECK(noi_floor_div3(x) == expected);
+    }
+    static const int32_t extreme_i32[] = {
+        INT32_MIN, INT32_MIN + 1, INT32_MIN + 2, -1000000000, -258, -257, -256,
+        -4, -3, -2, -1, 0, 1, 2, 3, 4, 255, 256, 1000000000, INT32_MAX - 2, INT32_MAX - 1, INT32_MAX
+    };
+    for (size_t i = 0; i < sizeof(extreme_i32) / sizeof(extreme_i32[0]); i++) {
+        int32_t x = extreme_i32[i];
+        int64_t q = (int64_t)x / 3;
+        int64_t r = (int64_t)x % 3;
+        int32_t expected = (int32_t)(q - (r < 0 ? 1 : 0));
+        CHECK(noi_floor_div3(x) == expected);
+    }
+
+    /* Worst-case inputs to noi_coset_rec (no signed overflow UB) */
+    static const uint32_t extreme_u[] = {
+        0u, 1u, 2u, 15u, 65535u, 0x7FFFFFFEu, 0x7FFFFFFFu, 0xFFFFFFFEu, 0xFFFFFFFFu
+    };
+    for (int s_B = 0; s_B <= 15; s_B++) {
+        int32_t half = s_B ? (1 << (s_B - 1)) : 0;
+        uint32_t rmax = (1u << s_B) - 1u;
+        for (size_t i = 0; i < sizeof(extreme_u) / sizeof(extreme_u[0]); i++) {
+            uint32_t u = extreme_u[i];
+            int16_t a = noi_coset_rec(u, 0u, s_B, half);
+            int16_t b = noi_coset_rec(u, rmax, s_B, half);
+            CHECK((uint16_t)(b - a) == (uint16_t)rmax);
+        }
+    }
+
+    /* Craft an RGB8 tile with s_B=15 dense blocks in Co/Cg that produce extreme int16_t residuals */
+    size_t tile_sz = 9u + 3u * 400u;
+    size_t file_sz = NOI_HEADER_SIZE + 4u + tile_sz + NOI_TRAILER_PAD;
+    uint8_t *buf = (uint8_t *)calloc(1, file_sz);
+    CHECK(buf != NULL);
+    memcpy(buf, "NOI1", 4);
+    noi_put_u32(buf + 4, 32u);
+    noi_put_u32(buf + 8, 32u);
+    buf[12] = NOI_FMT_RGB8;
+    noi_put_u32(buf + NOI_HEADER_SIZE, 0u);
+
+    uint8_t *tp = buf + NOI_HEADER_SIZE + 4u;
+    tp[0] = 128u;
+    noi_put_u16(tp + 1, 0x7FFFu); /* co anchor = +32767 */
+    noi_put_u16(tp + 3, 0x8000u); /* cg anchor = -32768 */
+    noi_put_u16(tp + 5, 400u);
+    noi_put_u16(tp + 7, 400u);
+    /* Fill Y/Co/Cg streams with dense headers (low 2 bits = 01, ctx=3, s_B=15 => 0xFD) + 0xFF payload */
+    uint8_t *base = tp + 9u;
+    memset(base, 0xFF, 3u * 400u);
+    base[0] = 0xFDu;
+    base[400] = 0xFDu;
+    base[800] = 0xFDu;
+
+    uint8_t out[32 * 32 * 3];
+    CHECK(noi_decode(buf, file_sz, out, sizeof(out), NULL) == 0);
+    CHECK(noi_decode_crop(buf, file_sz, 0, 0, 32, 32, out, sizeof(out)) == 0);
+    CHECK(noi_decode_crop(buf, file_sz, 1, 1, 17, 9, out, 17u * 9u * 3u) == 0);
+    free(buf);
+}
+
+static void test_unknown_rgba_mode(void) {
+    static const uint8_t bad_modes[] = {4u, 5u, 127u, 255u};
+    uint8_t dst[32 * 32 * 4];
+    for (size_t i = 0; i < sizeof(bad_modes); i++) {
+        /* Test both tail-sized and large (>= NOI_TILE_WINDOW) buffers */
+        size_t pay_sizes[] = {1u, 32u, NOI_TILE_WINDOW + 32u};
+        for (size_t j = 0; j < sizeof(pay_sizes) / sizeof(pay_sizes[0]); j++) {
+            size_t len = NOI_HEADER_SIZE + 4u + pay_sizes[j] + NOI_TRAILER_PAD;
+            uint8_t *buf = (uint8_t *)calloc(1, len);
+            CHECK(buf != NULL);
+            memcpy(buf, "NOI1", 4);
+            noi_put_u32(buf + 4, 32u);
+            noi_put_u32(buf + 8, 32u);
+            buf[12] = NOI_FMT_RGBA8;
+            noi_put_u32(buf + NOI_HEADER_SIZE, 0u);
+            buf[NOI_HEADER_SIZE + 4u] = bad_modes[i];
+
+            CHECK(noi_tile_window_needed(NOI_FMT_RGBA8, buf + NOI_HEADER_SIZE + 4u, 1u) == 1u);
+            CHECK(noi_decode(buf, len, dst, sizeof(dst), NULL) == -8);
+            CHECK(noi_decode_crop(buf, len, 0, 0, 32, 32, dst, sizeof(dst)) == -8);
+            CHECK(noi_decode_crop(buf, len, 1, 1, 10, 10, dst, 10u * 10u * 4u) == -8);
+            free(buf);
+        }
+        /* Direct exact-1-byte allocation test */
+        uint8_t *one = (uint8_t *)malloc(1u);
+        CHECK(one != NULL);
+        one[0] = bad_modes[i];
+        CHECK(noi_decode_tile_ex(NOI_FMT_RGBA8, one, one + 1u, 0u, dst, 32u, 32, 32, NULL) == -8);
+        free(one);
+    }
+}
+
+static void test_tail_cache_paths(void) {
+    /* 1. NoiTailCache hit in noi_decode & noi_decode_crop (4 tiles in 128x32 Gray8 & RGB8) */
+    static const noi_format_t fmts[] = {NOI_FMT_GRAY8, NOI_FMT_RGB8, NOI_FMT_RGBA8};
+    for (size_t fi = 0; fi < sizeof(fmts) / sizeof(fmts[0]); fi++) {
+        noi_format_t fmt = fmts[fi];
+        uint32_t w = 128u, h = 32u, bpp = noi_bpp((uint8_t)fmt);
+        size_t raw_sz = (size_t)w * (size_t)h * (size_t)bpp;
+        uint8_t *px = (uint8_t *)malloc(raw_sz);
+        uint8_t *out = (uint8_t *)malloc(raw_sz);
+        CHECK(px != NULL && out != NULL);
+        fill_pattern(px, w, h, fmt, 1);
+
+        noi_desc_t desc = {w, h, (uint8_t)fmt, 0};
+        size_t cap = noi_max_compressed_size(w, h, fmt);
+        uint8_t *comp = (uint8_t *)malloc(cap);
+        CHECK(comp != NULL);
+        size_t len = noi_encode(px, &desc, comp, cap);
+        CHECK(len > 0u);
+        uint8_t *exact = (uint8_t *)malloc(len);
+        CHECK(exact != NULL);
+        memcpy(exact, comp, len);
+        free(comp);
+
+        /* All 4 tiles have avail < need, so tile 0 populates tc and tiles 1..3 hit tc */
+        CHECK(noi_decode(exact, len, out, raw_sz, NULL) == 0);
+        CHECK(memcmp(out, px, raw_sz) == 0);
+        check_crop(exact, len, px, desc, 1u, 1u, 126u, 30u);
+
+        /* 2. off < tc->base fallback: reverse the 4 tile directory entries */
+        uint32_t d0 = noi_get_u32(exact + 16u);
+        uint32_t d1 = noi_get_u32(exact + 20u);
+        uint32_t d2 = noi_get_u32(exact + 24u);
+        uint32_t d3 = noi_get_u32(exact + 28u);
+        CHECK(!(d0 & NOI_TAG_SOLID) && !(d3 & NOI_TAG_SOLID) && d0 < d3);
+        noi_put_u32(exact + 16u, d3);
+        noi_put_u32(exact + 20u, d2);
+        noi_put_u32(exact + 24u, d1);
+        noi_put_u32(exact + 28u, d0);
+
+        /* Build expected horizontally-reversed-tile reference image */
+        uint8_t *rev_px = (uint8_t *)malloc(raw_sz);
+        CHECK(rev_px != NULL);
+        for (uint32_t y = 0; y < h; y++) {
+            for (uint32_t t = 0; t < 4u; t++) {
+                memcpy(rev_px + ((size_t)y * w + t * 32u) * bpp,
+                       px + ((size_t)y * w + (3u - t) * 32u) * bpp,
+                       32u * bpp);
+            }
+        }
+        memset(out, 0xCC, raw_sz);
+        CHECK(noi_decode(exact, len, out, raw_sz, NULL) == 0);
+        CHECK(memcmp(out, rev_px, raw_sz) == 0);
+        check_crop(exact, len, rev_px, desc, 1u, 1u, 126u, 30u);
+
+        free(rev_px);
+        free(exact);
+        free(px);
+        free(out);
+    }
+
+    /* 3. rel + need > tc->padded_len fallback via NoiTailCache directly:
+       Tile 0 is NOI_RGBA_SOLID_A with avail=4 (< need=5) => tc.padded_len = 9.
+       Tile 1 is NOI_RGBA_OPAQUE at off=1 (rel=1, need=NOI_TILE_WINDOW > 9) => triggers fallback! */
+    uint8_t tile_px[32 * 32 * 4];
+    fill_pattern(tile_px, 32u, 32u, NOI_FMT_RGBA8, 1); /* opaque gradient */
+    noi_desc_t d1 = {32u, 32u, NOI_FMT_RGBA8, 0};
+    size_t cap1 = noi_max_compressed_size(32u, 32u, NOI_FMT_RGBA8);
+    uint8_t *enc1 = (uint8_t *)malloc(cap1);
+    CHECK(enc1 != NULL);
+    size_t len1 = noi_encode(tile_px, &d1, enc1, cap1);
+    CHECK(len1 > NOI_HEADER_SIZE + 4u + NOI_TRAILER_PAD);
+    size_t pay1_len = len1 - NOI_HEADER_SIZE - 4u - NOI_TRAILER_PAD;
+    CHECK(enc1[NOI_HEADER_SIZE + 4u] == NOI_RGBA_OPAQUE);
+
+    /* Create buffer: [SOLID_A (4 bytes)] + [OPAQUE tile (pay1_len bytes)] */
+    size_t combo_len = 4u + pay1_len;
+    uint8_t *combo = (uint8_t *)malloc(combo_len);
+    CHECK(combo != NULL);
+    combo[0] = NOI_RGBA_SOLID_A; combo[1] = 10u; combo[2] = 20u; combo[3] = 30u;
+    memcpy(combo + 4u, enc1 + NOI_HEADER_SIZE + 4u, pay1_len);
+
+    NoiTailCache tc;
+    tc.ready = 0;
+    uint8_t dst[32 * 32 * 4];
+    /* First decode at off=0 with end=combo+4 (avail=4 < need=5) -> tc.base=0, tc.padded_len=9 */
+    CHECK(noi_decode_tile_ex(NOI_FMT_RGBA8, combo, combo + 4u, 0u, dst, 32u, 32, 32, &tc) == 0);
+    CHECK(tc.ready == 1 && tc.base == 0u && tc.padded_len == 9u);
+    CHECK(dst[0] == 10u && dst[1] == 20u && dst[2] == 30u && dst[3] == 0u);
+    /* Second decode at off=4 with end=combo+combo_len -> rel=4, rel+NOI_TILE_WINDOW > 9 -> fallback */
+    memset(dst, 0xAA, sizeof(dst));
+    CHECK(noi_decode_tile_ex(NOI_FMT_RGBA8, combo, combo + combo_len, 4u, dst, 32u, 32, 32, &tc) == 0);
+    CHECK(memcmp(dst, tile_px, sizeof(dst)) == 0);
+
+    free(combo);
+    free(enc1);
+}
+
+static void test_window_boundaries(void) {
+    static const struct {
+        noi_format_t fmt;
+        int pat;
+        size_t expected_need;
+    } cases[] = {
+        {NOI_FMT_GRAY8,  1, 4096u + 4u * NOI_BLOCK_MAX_BYTES + 8u},
+        {NOI_FMT_GRAY16, 1, 6144u + 4u * NOI_BLOCK_MAX_BYTES + 8u},
+        {NOI_FMT_RGB8,   1, 8192u + NOI_STREAM_MAX_BYTES + 8u},
+        {NOI_FMT_RGBA8,  1, NOI_TILE_WINDOW}, /* OPAQUE */
+        {NOI_FMT_RGBA8,  2, NOI_TILE_WINDOW}, /* VAR_A  */
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        noi_format_t fmt = cases[i].fmt;
+        size_t need = cases[i].expected_need;
+        uint32_t bpp = noi_bpp((uint8_t)fmt);
+        size_t raw_sz = 32u * 32u * (size_t)bpp;
+        uint8_t *px = (uint8_t *)malloc(raw_sz);
+        uint8_t *out = (uint8_t *)malloc(raw_sz);
+        CHECK(px != NULL && out != NULL);
+        fill_pattern(px, 32u, 32u, fmt, cases[i].pat);
+
+        noi_desc_t desc = {32u, 32u, (uint8_t)fmt, 0};
+        size_t cap = noi_max_compressed_size(32u, 32u, fmt);
+        uint8_t *enc = (uint8_t *)malloc(cap);
+        CHECK(enc != NULL);
+        size_t len = noi_encode(px, &desc, enc, cap);
+        CHECK(len > 0u);
+        size_t pay_off = NOI_HEADER_SIZE + 4u;
+        size_t pay_len = len - pay_off - NOI_TRAILER_PAD;
+        CHECK(noi_tile_window_needed((uint8_t)fmt, enc + pay_off, pay_len) == need);
+
+        /* Test exact malloc buffers at avail == need and avail == need - 1 */
+        size_t avails[2] = {need, need - 1u};
+        for (int a = 0; a < 2; a++) {
+            size_t av = avails[a];
+            size_t total_len = pay_off + av;
+            uint8_t *buf = (uint8_t *)calloc(1, total_len);
+            CHECK(buf != NULL);
+            memcpy(buf, enc, pay_off + (pay_len < av ? pay_len : av));
+            memset(out, 0xAA, raw_sz);
+            CHECK(noi_decode(buf, total_len, out, raw_sz, NULL) == 0);
+            CHECK(memcmp(out, px, raw_sz) == 0);
+            free(buf);
+        }
+
+        /* Also test exact malloc(av) directly on noi_decode_tile_ex with worst-case stream start */
+        for (int a = 0; a < 2; a++) {
+            size_t av = avails[a];
+            uint8_t *tbuf = (uint8_t *)calloc(1, av);
+            CHECK(tbuf != NULL);
+            memcpy(tbuf, enc + pay_off, pay_len < av ? pay_len : av);
+            memset(out, 0x55, raw_sz);
+            CHECK(noi_decode_tile_ex((uint8_t)fmt, tbuf, tbuf + av, 0u, out, 32u, 32, 32, NULL) == 0);
+            CHECK(memcmp(out, px, raw_sz) == 0);
+            free(tbuf);
+        }
+
+        free(enc);
+        free(px);
+        free(out);
+    }
+
+    /* RGBA_SOLID_A exact boundary tests at avail = 5, 4, 1, 0 */
+    static const uint8_t solid_a[5] = {NOI_RGBA_SOLID_A, 12u, 34u, 56u, 78u};
+    static const size_t sa_avails[] = {5u, 4u, 1u, 0u};
+    uint8_t dst[32 * 32 * 4];
+    for (size_t i = 0; i < sizeof(sa_avails) / sizeof(sa_avails[0]); i++) {
+        size_t av = sa_avails[i];
+        uint8_t *tbuf = (uint8_t *)malloc(av > 0u ? av : 1u);
+        CHECK(tbuf != NULL);
+        if (av > 0u) memcpy(tbuf, solid_a, av);
+        memset(dst, 0xAA, sizeof(dst));
+        CHECK(noi_decode_tile_ex(NOI_FMT_RGBA8, tbuf, tbuf + av, 0u, dst, 32u, 32, 32, NULL) == 0);
+        if (av == 5u) {
+            for (int p = 0; p < 1024; p++) {
+                CHECK(dst[4*p+0] == 12u && dst[4*p+1] == 34u && dst[4*p+2] == 56u && dst[4*p+3] == 78u);
+            }
+        } else if (av == 4u) {
+            CHECK(dst[0] == 12u && dst[1] == 34u && dst[2] == 56u && dst[3] == 0u);
+        } else if (av == 1u) {
+            CHECK(dst[0] == 0u && dst[1] == 0u && dst[2] == 0u && dst[3] == 0u);
+        }
+        free(tbuf);
+    }
+}
+
+static void test_crop_top_strips(void) {
+    static const struct { noi_format_t fmt; int pat; } cases[] = {
+        {NOI_FMT_GRAY8,  1},
+        {NOI_FMT_GRAY16, 1},
+        {NOI_FMT_RGB8,   1},
+        {NOI_FMT_RGBA8,  1}, /* OPAQUE  */
+        {NOI_FMT_RGBA8,  2}, /* VAR_A   */
+        {NOI_FMT_RGBA8,  4}, /* SOLID_A */
+        {NOI_FMT_RGBA8,  5}, /* CONST_A */
+    };
+    static const uint32_t strip_heights[] = {1u, 7u, 8u, 9u, 15u, 16u, 17u, 24u, 25u, 31u, 32u};
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        noi_format_t fmt = cases[i].fmt;
+        uint32_t w = 73u, h = 73u, bpp = noi_bpp((uint8_t)fmt);
+        size_t raw_sz = (size_t)w * (size_t)h * (size_t)bpp;
+        uint8_t *px = (uint8_t *)malloc(raw_sz);
+        CHECK(px != NULL);
+        fill_pattern(px, w, h, fmt, cases[i].pat);
+
+        noi_desc_t desc = {w, h, (uint8_t)fmt, 0};
+        size_t cap = noi_max_compressed_size(w, h, fmt);
+        uint8_t *enc = (uint8_t *)malloc(cap);
+        CHECK(enc != NULL);
+        size_t len = noi_encode(px, &desc, enc, cap);
+        CHECK(len > 0u);
+
+        for (size_t hi = 0; hi < sizeof(strip_heights) / sizeof(strip_heights[0]); hi++) {
+            uint32_t ch = strip_heights[hi];
+            check_crop(enc, len, px, desc, 0u, 0u, 73u, ch);
+            check_crop(enc, len, px, desc, 5u, 0u, 60u, ch);
+            check_crop(enc, len, px, desc, 0u, 32u, 73u, ch);
+        }
+        /* Cross-tile boundary where bottom tile only needs top 3 rows (y_lim = 3) */
+        check_crop(enc, len, px, desc, 10u, 30u, 50u, 5u);
+        check_crop(enc, len, px, desc, 0u, 60u, 73u, 13u);
+
+        free(enc);
+        free(px);
+    }
+}
+
+static void test_damaged_sweep(void) {
+    /* Stream-length > noi_max_tile_bytes(fmt) returns -8 on both fast and tail paths */
+    static const struct {
+        noi_format_t fmt;
+        uint8_t mode;
+        size_t len_off;
+    } stream_cases[] = {
+        {NOI_FMT_GRAY8,  0u,               1u},
+        {NOI_FMT_GRAY16, 0u,               2u},
+        {NOI_FMT_RGB8,   0u,               5u},
+        {NOI_FMT_RGBA8,  NOI_RGBA_OPAQUE,  6u},
+        {NOI_FMT_RGBA8,  NOI_RGBA_CONST_A, 7u},
+        {NOI_FMT_RGBA8,  NOI_RGBA_VAR_A,   7u},
+    };
+    uint8_t dst[32 * 32 * 4];
+    for (size_t i = 0; i < sizeof(stream_cases) / sizeof(stream_cases[0]); i++) {
+        size_t pay_sizes[2] = {32u, NOI_TILE_WINDOW + 32u};
+        for (int s = 0; s < 2; s++) {
+            size_t len = NOI_HEADER_SIZE + 4u + pay_sizes[s] + NOI_TRAILER_PAD;
+            uint8_t *buf = (uint8_t *)calloc(1, len);
+            CHECK(buf != NULL);
+            memcpy(buf, "NOI1", 4);
+            noi_put_u32(buf + 4, 32u);
+            noi_put_u32(buf + 8, 32u);
+            buf[12] = (uint8_t)stream_cases[i].fmt;
+            noi_put_u32(buf + NOI_HEADER_SIZE, 0u);
+            uint8_t *t = buf + NOI_HEADER_SIZE + 4u;
+            if (stream_cases[i].fmt == NOI_FMT_RGBA8) t[0] = stream_cases[i].mode;
+            noi_put_u16(t + stream_cases[i].len_off, 0xFFFFu);
+
+            CHECK(noi_decode(buf, len, dst, sizeof(dst), NULL) == -8);
+            CHECK(noi_decode_crop(buf, len, 0, 0, 32, 32, dst, sizeof(dst)) == -8);
+            CHECK(noi_decode_crop(buf, len, 1, 1, 8, 8, dst, sizeof(dst)) == -8);
+            free(buf);
+        }
+    }
+
+    /* Directory offset == payload_len and 0x7FFFFFFF return -8 */
+    size_t len = NOI_HEADER_SIZE + 4u + 16u + NOI_TRAILER_PAD;
+    uint8_t *buf = (uint8_t *)calloc(1, len);
+    CHECK(buf != NULL);
+    memcpy(buf, "NOI1", 4);
+    noi_put_u32(buf + 4, 32u);
+    noi_put_u32(buf + 8, 32u);
+    buf[12] = NOI_FMT_GRAY8;
+    noi_put_u32(buf + NOI_HEADER_SIZE, 16u); /* == payload_len */
+    CHECK(noi_decode(buf, len, dst, sizeof(dst), NULL) == -8);
+    CHECK(noi_decode_crop(buf, len, 0, 0, 32, 32, dst, sizeof(dst)) == -8);
+    noi_put_u32(buf + NOI_HEADER_SIZE, 0x7FFFFFFFu);
+    CHECK(noi_decode(buf, len, dst, sizeof(dst), NULL) == -8);
+    CHECK(noi_decode_crop(buf, len, 0, 0, 32, 32, dst, sizeof(dst)) == -8);
+    free(buf);
+}
+
 static uint8_t *load_ppm(const char *path, uint32_t *out_w, uint32_t *out_h) {
     FILE *f = fopen(path, "rb");
     if (!f) return NULL;
@@ -686,6 +1107,13 @@ int main(int argc, char **argv) {
     test_rgba8_mixed();
     test_max_compressed_size();
     test_api_results();
+    test_dim_limits();
+    test_ub_extremes();
+    test_unknown_rgba_mode();
+    test_tail_cache_paths();
+    test_window_boundaries();
+    test_crop_top_strips();
+    test_damaged_sweep();
     if (run_error_tests() != 0) {
         fprintf(stderr, "FAIL: error handling tests\n");
         return 1;

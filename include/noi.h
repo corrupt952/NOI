@@ -47,11 +47,12 @@ int    noi_decode_crop(const void *src, size_t src_len,
 
 #define NOI_HEADER_SIZE   16u
 #define NOI_TRAILER_PAD   16u
+#define NOI_MAX_DIM       65535u
 #define NOI_TAG_SOLID     0x80000000u
 #define NOI_TAG_ALPHA0    0x40000000u
 #define NOI_OFF_MASK      0x7FFFFFFFu
 
-#define NOI_SYMBOL_MAX_BITS  95u
+#define NOI_SYMBOL_MAX_BITS  88u
 #define NOI_BLOCK_MAX_BYTES  ((8u + 64u * NOI_SYMBOL_MAX_BITS + 7u) / 8u)
 #define NOI_STREAM_MAX_BYTES (16u * NOI_BLOCK_MAX_BYTES)
 #define NOI_TILE_WINDOW      (10240u + NOI_STREAM_MAX_BYTES + 8u)
@@ -95,7 +96,7 @@ static inline int noi_dir_bytes(uint32_t w, uint32_t h, size_t *out) {
     return 0;
 }
 static inline int noi_raw_bytes(uint32_t w, uint32_t h, uint32_t bpp, size_t *out) {
-    if (bpp == 0u || (size_t)h > SIZE_MAX / bpp / (size_t)w) return -1;
+    if (w == 0u || h == 0u || bpp == 0u || (size_t)h > SIZE_MAX / (size_t)bpp / (size_t)w) return -1;
     *out = (size_t)w * (size_t)h * (size_t)bpp;
     return 0;
 }
@@ -170,10 +171,10 @@ static inline int32_t noi_med_pred(int32_t a, int32_t b, int32_t c) {
     return p < mn ? mn : (p > mx ? mx : p);
 }
 static inline int32_t noi_floor_div3(int32_t x) {
-    return (((x + 258) * 21846) >> 16) - 86;
+    return (int32_t)((int64_t)((uint64_t)((int64_t)x + 2147483649LL) / 3ULL) - 715827883LL);
 }
 static inline int16_t noi_coset_rec(uint32_t u, uint32_t r, int s_B, int32_t half) {
-    return (int16_t)((int32_t)((uint32_t)noi_zz_dec(u) << s_B) + (int32_t)r - half);
+    return (int16_t)(((uint32_t)noi_zz_dec(u) << s_B) + r - (uint32_t)half);
 }
 
 typedef struct { uint64_t buf; int bits; uint8_t *ptr, *start; } noi_bw_t;
@@ -625,7 +626,9 @@ static inline void noi_fused_strip_color(
         if (x_lim > 0) { noi_ycocg3_inv_rgb(ay, aco, acg, dst); if (out_ch == 4) dst[3] = (uint8_t)aa; }
         for (int x = 1; x < x_lim; x++) {
             int bx = x >> 3, rx = x & 7;
-            ay = (uint8_t)(ay + (int32_t)sy[bx][rx]); aco += (int32_t)sco[bx][rx]; acg += (int32_t)scg[bx][rx];
+            ay = (uint8_t)(ay + (int32_t)sy[bx][rx]);
+            aco = (int16_t)(uint16_t)(aco + (int32_t)sco[bx][rx]);
+            acg = (int16_t)(uint16_t)(acg + (int32_t)scg[bx][rx]);
             prv_y[x] = (uint8_t)ay; prv_co[x] = (int16_t)aco; prv_cg[x] = (int16_t)acg;
             uint8_t *px = dst + (size_t)x * (size_t)out_ch;
             noi_ycocg3_inv_rgb(ay, aco, acg, px);
@@ -642,7 +645,9 @@ static inline void noi_fused_strip_color(
             uint8_t *out = dst + (size_t)y * (size_t)stride_px * 3u;
             int ry_off = (y & 7) * 8;
             int32_t cy = prv_y[0], cco = prv_co[0], ccg = prv_cg[0];
-            int32_t ay = (uint8_t)(cy + (int32_t)sy[0][ry_off]), aco = cco + (int32_t)sco[0][ry_off], acg = ccg + (int32_t)scg[0][ry_off];
+            int32_t ay = (uint8_t)(cy + (int32_t)sy[0][ry_off]);
+            int32_t aco = (int16_t)(uint16_t)(cco + (int32_t)sco[0][ry_off]);
+            int32_t acg = (int16_t)(uint16_t)(ccg + (int32_t)scg[0][ry_off]);
             prv_y[0] = (uint8_t)ay; prv_co[0] = (int16_t)aco; prv_cg[0] = (int16_t)acg;
             noi_ycocg3_inv_rgb(ay, aco, acg, out);
             for (int bx = 0; bx < 4; bx++) {
@@ -651,8 +656,8 @@ static inline void noi_fused_strip_color(
                     int x = bx * 8 + dx;
                     int32_t by_v = prv_y[x], bco_v = prv_co[x], bcg_v = prv_cg[x];
                     ay = (uint8_t)(noi_med_pred(ay, by_v, cy) + (int32_t)ry[dx]);
-                    aco = noi_med_pred(aco, bco_v, cco) + (int32_t)rco[dx];
-                    acg = noi_med_pred(acg, bcg_v, ccg) + (int32_t)rcg[dx];
+                    aco = (int16_t)(uint16_t)(noi_med_pred(aco, bco_v, cco) + (int32_t)rco[dx]);
+                    acg = (int16_t)(uint16_t)(noi_med_pred(acg, bcg_v, ccg) + (int32_t)rcg[dx]);
                     cy = by_v; cco = bco_v; ccg = bcg_v;
                     prv_y[x] = (uint8_t)ay; prv_co[x] = (int16_t)aco; prv_cg[x] = (int16_t)acg;
                     noi_ycocg3_inv_rgb(ay, aco, acg, out + 3 * x);
@@ -665,7 +670,9 @@ static inline void noi_fused_strip_color(
             int ry_off = (y & 7) * 8;
             int32_t cy = prv_y[0], cco = prv_co[0], ccg = prv_cg[0];
             int32_t ca = has_var_a ? (int32_t)prv_a[0] : (int32_t)const_a;
-            int32_t ay = (uint8_t)(cy + (int32_t)sy[0][ry_off]), aco = cco + (int32_t)sco[0][ry_off], acg = ccg + (int32_t)scg[0][ry_off];
+            int32_t ay = (uint8_t)(cy + (int32_t)sy[0][ry_off]);
+            int32_t aco = (int16_t)(uint16_t)(cco + (int32_t)sco[0][ry_off]);
+            int32_t acg = (int16_t)(uint16_t)(ccg + (int32_t)scg[0][ry_off]);
             int32_t aa = has_var_a ? (uint8_t)(ca + (int32_t)sa[0][ry_off]) : (int32_t)const_a;
             prv_y[0] = (uint8_t)ay; prv_co[0] = (int16_t)aco; prv_cg[0] = (int16_t)acg;
             if (has_var_a) prv_a[0] = (uint8_t)aa;
@@ -674,8 +681,8 @@ static inline void noi_fused_strip_color(
                 int bx = x >> 3, rx = ry_off + (x & 7);
                 int32_t by_v = prv_y[x], bco_v = prv_co[x], bcg_v = prv_cg[x];
                 ay = (uint8_t)(noi_med_pred(ay, by_v, cy) + (int32_t)sy[bx][rx]);
-                aco = noi_med_pred(aco, bco_v, cco) + (int32_t)sco[bx][rx];
-                acg = noi_med_pred(acg, bcg_v, ccg) + (int32_t)scg[bx][rx];
+                aco = (int16_t)(uint16_t)(noi_med_pred(aco, bco_v, cco) + (int32_t)sco[bx][rx]);
+                acg = (int16_t)(uint16_t)(noi_med_pred(acg, bcg_v, ccg) + (int32_t)scg[bx][rx]);
                 cy = by_v; cco = bco_v; ccg = bcg_v;
                 prv_y[x] = (uint8_t)ay; prv_co[x] = (int16_t)aco; prv_cg[x] = (int16_t)acg;
                 uint8_t *px = out + (size_t)x * (size_t)out_ch;
@@ -877,7 +884,19 @@ static inline size_t noi_last_stream_start(uint8_t fmt, const uint8_t *t) {
     if (t[0] == NOI_RGBA_OPAQUE)  return 10u + (size_t)noi_get_u16(t + 6) + noi_get_u16(t + 8);
     if (t[0] == NOI_RGBA_CONST_A) return 11u + (size_t)noi_get_u16(t + 7) + noi_get_u16(t + 9);
     if (t[0] == NOI_RGBA_SOLID_A) return 5u;
-    return 13u + (size_t)noi_get_u16(t + 7) + noi_get_u16(t + 9) + noi_get_u16(t + 11);
+    if (t[0] == NOI_RGBA_VAR_A)   return 13u + (size_t)noi_get_u16(t + 7) + noi_get_u16(t + 9) + noi_get_u16(t + 11);
+    return SIZE_MAX;
+}
+
+static inline size_t noi_tile_window_needed(uint8_t fmt, const uint8_t *tsrc, size_t avail) {
+    if (fmt == NOI_FMT_GRAY8)  return 4096u + 4u * NOI_BLOCK_MAX_BYTES + 8u;
+    if (fmt == NOI_FMT_GRAY16) return 6144u + 4u * NOI_BLOCK_MAX_BYTES + 8u;
+    if (fmt == NOI_FMT_RGB8)   return 8192u + NOI_STREAM_MAX_BYTES + 8u;
+    if (avail == 0u) return NOI_TILE_WINDOW;
+    uint8_t mode = tsrc[0];
+    if (mode == NOI_RGBA_SOLID_A) return 5u;
+    if (mode > NOI_RGBA_SOLID_A)  return 1u;
+    return NOI_TILE_WINDOW;
 }
 
 static void noi_decode_tile_data(uint8_t fmt, const uint8_t *tsrc,
@@ -907,6 +926,7 @@ static void noi_decode_tile_data(uint8_t fmt, const uint8_t *tsrc,
     if (flags == NOI_RGBA_OPAQUE)  { noi_decode_ycocg3(tsrc + 1, 4, 255u, out, stride_px, x_lim, y_lim); return; }
     if (flags == NOI_RGBA_CONST_A) { noi_decode_ycocg3(tsrc + 2, 4, tsrc[1], out, stride_px, x_lim, y_lim); return; }
     if (flags == NOI_RGBA_SOLID_A) { noi_fill_solid_color(out, stride_px, 4, x_lim, y_lim, tsrc[1], tsrc[2], tsrc[3], tsrc[4]); return; }
+    if (flags != NOI_RGBA_VAR_A)   return;
 
     const uint8_t *tp = tsrc + 1;
     uint16_t ly = noi_get_u16(tp + 6), lco = noi_get_u16(tp + 8), lcg = noi_get_u16(tp + 10);
@@ -927,34 +947,79 @@ static void noi_decode_tile_data(uint8_t fmt, const uint8_t *tsrc,
     }
 }
 
-static NOI_NOINLINE int noi_decode_tile_tail(uint8_t fmt, const uint8_t *tsrc, size_t avail,
+typedef struct {
+    size_t  base;
+    size_t  padded_len;
+    int     ready;
+    uint8_t buf[NOI_TILE_WINDOW * 2u + 16u];
+} NoiTailCache;
+
+static NOI_NOINLINE int noi_decode_tile_tail(uint8_t fmt, const uint8_t *tsrc, size_t avail, size_t need,
                                              void *dst, uint32_t stride_px, int x_lim, int y_lim) {
     uint8_t win[NOI_TILE_WINDOW];
-    memcpy(win, tsrc, avail);
-    memset(win + avail, 0, sizeof(win) - avail);
+    if (avail > 0u) memcpy(win, tsrc, avail);
+    memset(win + avail, 0, need - avail);
     if (noi_last_stream_start(fmt, win) > noi_max_tile_bytes(fmt)) return -8;
     noi_decode_tile_data(fmt, win, dst, stride_px, x_lim, y_lim);
     return 0;
 }
 
-static inline int noi_decode_tile(uint8_t fmt, const uint8_t *payload, const uint8_t *end, uint32_t entry,
-                                  void *dst, uint32_t stride_px, int x_lim, int y_lim) {
+static NOI_NOINLINE int noi_decode_tile_tail_cached(uint8_t fmt, const uint8_t *payload,
+                                                    size_t off, size_t avail, size_t need,
+                                                    void *dst, uint32_t stride_px,
+                                                    int x_lim, int y_lim, NoiTailCache *tc) {
+    if (tc) {
+        if (!tc->ready) {
+            tc->base = off;
+            if (avail > 0u) memcpy(tc->buf, payload + off, avail);
+            memset(tc->buf + avail, 0, need);
+            tc->padded_len = avail + need;
+            tc->ready = 1;
+            if (noi_last_stream_start(fmt, tc->buf) > noi_max_tile_bytes(fmt)) return -8;
+            noi_decode_tile_data(fmt, tc->buf, dst, stride_px, x_lim, y_lim);
+            return 0;
+        }
+        if (off >= tc->base) {
+            size_t rel = off - tc->base;
+            if (rel + need <= tc->padded_len) {
+                const uint8_t *p = tc->buf + rel;
+                if (noi_last_stream_start(fmt, p) > noi_max_tile_bytes(fmt)) return -8;
+                noi_decode_tile_data(fmt, p, dst, stride_px, x_lim, y_lim);
+                return 0;
+            }
+        }
+    }
+    return noi_decode_tile_tail(fmt, payload + off, avail, need, dst, stride_px, x_lim, y_lim);
+}
+
+static inline int noi_decode_tile_ex(uint8_t fmt, const uint8_t *payload, const uint8_t *end, uint32_t entry,
+                                     void *dst, uint32_t stride_px, int x_lim, int y_lim, NoiTailCache *tc) {
     if (entry & NOI_TAG_SOLID) {
         noi_fill_solid_tile(fmt, entry, dst, stride_px, x_lim, y_lim);
         return 0;
     }
-    const uint8_t *tsrc = payload + (entry & NOI_OFF_MASK);
+    size_t off = (size_t)(entry & NOI_OFF_MASK);
+    const uint8_t *tsrc = payload + off;
     size_t avail = (size_t)(end - tsrc);
-    if (avail < NOI_TILE_WINDOW) return noi_decode_tile_tail(fmt, tsrc, avail, dst, stride_px, x_lim, y_lim);
+    size_t need = noi_tile_window_needed(fmt, tsrc, avail);
+    if (need == 1u) return -8;
+    if (avail < need) {
+        return noi_decode_tile_tail_cached(fmt, payload, off, avail, need, dst, stride_px, x_lim, y_lim, tc);
+    }
     if (noi_last_stream_start(fmt, tsrc) > noi_max_tile_bytes(fmt)) return -8;
     noi_decode_tile_data(fmt, tsrc, dst, stride_px, x_lim, y_lim);
     return 0;
 }
 
+static inline int noi_decode_tile(uint8_t fmt, const uint8_t *payload, const uint8_t *end, uint32_t entry,
+                                  void *dst, uint32_t stride_px, int x_lim, int y_lim) {
+    return noi_decode_tile_ex(fmt, payload, end, entry, dst, stride_px, x_lim, y_lim, NULL);
+}
+
 size_t noi_max_compressed_size(uint32_t width, uint32_t height, noi_format_t format) {
     if ((int)format < (int)NOI_FMT_GRAY8 || (int)format > (int)NOI_FMT_RGBA8) return 0u;
     size_t max_tile = noi_max_tile_bytes((uint8_t)format);
-    if (width == 0u || height == 0u || max_tile == 0u) return 0u;
+    if (width == 0u || height == 0u || width > NOI_MAX_DIM || height > NOI_MAX_DIM || max_tile == 0u) return 0u;
     size_t dir_bytes;
     if (noi_dir_bytes(width, height, &dir_bytes) != 0) return 0u;
     size_t n_tiles = dir_bytes / 4u;
@@ -968,7 +1033,7 @@ int noi_read_header(const void *src, size_t src_len, noi_desc_t *desc) {
     if (memcmp(p, "NOI1", 4) != 0) return -2;
     uint32_t w = noi_get_u32(p + 4), h = noi_get_u32(p + 8);
     uint8_t fmt = p[12];
-    if (w == 0u || h == 0u || noi_bpp(fmt) == 0u) return -3;
+    if (w == 0u || h == 0u || w > NOI_MAX_DIM || h > NOI_MAX_DIM || noi_bpp(fmt) == 0u) return -3;
     desc->width = w; desc->height = h; desc->format = fmt; desc->flags = p[13];
     return 0;
 }
@@ -978,9 +1043,9 @@ size_t noi_encode(const void *pixels, const noi_desc_t *desc, void *dst, size_t 
     uint32_t w = desc->width, h = desc->height;
     uint8_t fmt = desc->format;
     size_t max_tile = noi_max_tile_bytes(fmt);
-    if (w == 0u || h == 0u || max_tile == 0u) return 0u;
+    if (w == 0u || h == 0u || w > NOI_MAX_DIM || h > NOI_MAX_DIM || max_tile == 0u) return 0u;
 
-    uint32_t tx = (w + 31u) / 32u, ty = (h + 31u) / 32u;
+    uint32_t tx = (uint32_t)(((uint64_t)w + 31u) / 32u), ty = (uint32_t)(((uint64_t)h + 31u) / 32u);
     size_t dir_bytes;
     if (noi_dir_bytes(w, h, &dir_bytes) != 0) return 0u;
     size_t hdr_total = (size_t)NOI_HEADER_SIZE + dir_bytes;
@@ -991,7 +1056,7 @@ size_t noi_encode(const void *pixels, const noi_desc_t *desc, void *dst, size_t 
 
     for (uint32_t tj = 0; tj < ty; tj++) {
         for (uint32_t ti = 0; ti < tx; ti++) {
-            if (cur + max_tile + NOI_TRAILER_PAD > payload_cap) return 0u;
+            if (payload_cap - cur < max_tile + NOI_TRAILER_PAD) return 0u;
             uint32_t entry = 0u;
             size_t sz = 0u;
             if (fmt == NOI_FMT_GRAY8)       sz = noi_encode_tile_gray8((const uint8_t *)pixels, w, h, ti * 32u, tj * 32u, payload + cur, &entry);
@@ -1023,7 +1088,7 @@ int noi_decode(const void *src, size_t src_len, void *dst, size_t dst_cap, noi_d
     size_t raw_bytes;
     if (noi_raw_bytes(desc.width, desc.height, bpp, &raw_bytes) != 0 || dst_cap < raw_bytes) return -5;
 
-    uint32_t tx = (desc.width + 31u) / 32u, ty = (desc.height + 31u) / 32u;
+    uint32_t tx = (uint32_t)(((uint64_t)desc.width + 31u) / 32u), ty = (uint32_t)(((uint64_t)desc.height + 31u) / 32u);
     size_t dir_bytes;
     if (noi_dir_bytes(desc.width, desc.height, &dir_bytes) != 0) return -6;
     if ((size_t)NOI_HEADER_SIZE + dir_bytes + NOI_TRAILER_PAD > src_len) return -6;
@@ -1035,16 +1100,18 @@ int noi_decode(const void *src, size_t src_len, void *dst, size_t dst_cap, noi_d
     }
     const uint8_t *end = (const uint8_t *)src + src_len;
     uint8_t *out = (uint8_t *)dst;
+    NoiTailCache tc;
+    tc.ready = 0;
     for (uint32_t tj = 0; tj < ty; tj++) {
-        uint32_t y0 = tj * 32u;
+        uint64_t y0 = (uint64_t)tj * 32u;
         int y_lim = (y0 + 32u <= desc.height) ? 32 : (int)(desc.height - y0);
         for (uint32_t ti = 0; ti < tx; ti++) {
-            uint32_t x0 = ti * 32u;
+            uint64_t x0 = (uint64_t)ti * 32u;
             int x_lim = (x0 + 32u <= desc.width) ? 32 : (int)(desc.width - x0);
             uint32_t entry = noi_get_u32(dir_ptr + ((size_t)tj * (size_t)tx + (size_t)ti) * 4u);
-            if (noi_decode_tile(desc.format, payload, end, entry,
-                                out + ((size_t)y0 * (size_t)desc.width + (size_t)x0) * (size_t)bpp,
-                                desc.width, x_lim, y_lim) != 0) return -8;
+            if (noi_decode_tile_ex(desc.format, payload, end, entry,
+                                   out + ((size_t)y0 * (size_t)desc.width + (size_t)x0) * (size_t)bpp,
+                                   desc.width, x_lim, y_lim, &tc) != 0) return -8;
         }
     }
     if (out_desc) *out_desc = desc;
@@ -1063,7 +1130,7 @@ int noi_decode_crop(const void *src, size_t src_len,
     size_t crop_bytes;
     if (noi_raw_bytes(cw, ch, bpp, &crop_bytes) != 0 || dst_cap < crop_bytes) return -6;
 
-    uint32_t tx = (desc.width + 31u) / 32u;
+    uint32_t tx = (uint32_t)(((uint64_t)desc.width + 31u) / 32u);
     size_t dir_bytes;
     if (noi_dir_bytes(desc.width, desc.height, &dir_bytes) != 0) return -7;
     if ((size_t)NOI_HEADER_SIZE + dir_bytes + NOI_TRAILER_PAD > src_len) return -7;
@@ -1083,19 +1150,23 @@ int noi_decode_crop(const void *src, size_t src_len,
         return noi_decode_tile(desc.format, payload, end, entry, dst, 32u, 32, 32);
     }
 
+    NoiTailCache tc;
+    tc.ready = 0;
     for (uint32_t tj = tj0; tj <= tj1; tj++) {
-        uint32_t ty0 = tj * 32u;
-        uint32_t iy0 = (cy > ty0) ? cy : ty0, iy1 = (cy + ch < ty0 + 32u) ? (cy + ch) : (ty0 + 32u);
-        int y_lim = (ty0 + 32u <= desc.height) ? 32 : (int)(desc.height - ty0);
+        uint64_t ty0 = (uint64_t)tj * 32u;
+        uint64_t iy0 = (cy > ty0) ? cy : ty0;
+        uint64_t iy1 = ((uint64_t)cy + ch < ty0 + 32u) ? ((uint64_t)cy + ch) : (ty0 + 32u);
+        int y_lim = (int)(iy1 - ty0);
         for (uint32_t ti = ti0; ti <= ti1; ti++) {
-            uint32_t tx0 = ti * 32u;
-            uint32_t ix0 = (cx > tx0) ? cx : tx0, ix1 = (cx + cw < tx0 + 32u) ? (cx + cw) : (tx0 + 32u);
+            uint64_t tx0 = (uint64_t)ti * 32u;
+            uint64_t ix0 = (cx > tx0) ? cx : tx0;
+            uint64_t ix1 = ((uint64_t)cx + cw < tx0 + 32u) ? ((uint64_t)cx + cw) : (tx0 + 32u);
             int x_lim = (tx0 + 32u <= desc.width) ? 32 : (int)(desc.width - tx0);
             uint32_t entry = noi_get_u32(dir_ptr + ((size_t)tj * (size_t)tx + (size_t)ti) * 4u);
             uint8_t tmp[32 * 32 * 4];
-            if (noi_decode_tile(desc.format, payload, end, entry, tmp, 32u, x_lim, y_lim) != 0) return -8;
+            if (noi_decode_tile_ex(desc.format, payload, end, entry, tmp, 32u, x_lim, y_lim, &tc) != 0) return -8;
             size_t row_bytes = (size_t)(ix1 - ix0) * (size_t)bpp;
-            for (uint32_t y = iy0; y < iy1; y++) {
+            for (uint64_t y = iy0; y < iy1; y++) {
                 memcpy((uint8_t *)dst + ((size_t)(y - cy) * (size_t)cw + (size_t)(ix0 - cx)) * (size_t)bpp,
                        tmp + ((size_t)(y - ty0) * 32u + (size_t)(ix0 - tx0)) * (size_t)bpp,
                        row_bytes);
