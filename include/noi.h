@@ -1002,6 +1002,7 @@ static inline int noi_decode_tile_ex(uint8_t fmt, const uint8_t *payload, const 
     const uint8_t *tsrc = payload + off;
     size_t avail = (size_t)(end - tsrc);
     size_t need = noi_tile_window_needed(fmt, tsrc, avail);
+    if (need == 1u) return -8;
     if (avail < need) {
         return noi_decode_tile_tail_cached(fmt, payload, off, avail, need, dst, stride_px, x_lim, y_lim, tc);
     }
