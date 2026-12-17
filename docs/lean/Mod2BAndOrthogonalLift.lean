@@ -244,11 +244,17 @@ theorem ycocgR_strictly_suboptimal :
 
 /-! ## 4. Block Random-Access Framing Bounds -/
 
-/-- Worst-case byte-alignment padding (4 bits), average alignment padding (3.5 bits),
-    and 16-bit block index entry per `B × B` random-access block. -/
+/-- Theoretical 16-bit index lower-bound model: 4-bit padding, 3.5-bit average padding,
+    and a 16-bit block index entry per `B × B` random-access block. -/
 def alignBitsWorst : Rat := 4
 def alignBitsAvg   : Rat := 7 / 2
 def indexBits16    : Rat := 16
+
+/-- Actual NOI v1.0 container framing parameters (`include/noi.h`):
+    32-bit flat directory entry per `32 × 32` tile plus up to 7 trailing alignment bits
+    per byte-aligned bitstream (`4` streams for Gray8/Gray16, `3` for RGB8, `4` for RGBA8 VAR_A). -/
+def indexBits32      : Rat := 32
+def alignBitsByteMax : Rat := 7
 
 /-- Framing overhead in bits per pixel (bpp) for a `B × B` block. -/
 def framingBpp (totalBits : Rat) (B : Nat) : Rat :=
@@ -280,9 +286,22 @@ theorem framing_block_size_threshold (B : Nat) : 1000 < B * B ↔ 32 ≤ B := by
     have hsq : 32 * 32 ≤ B * B := Nat.mul_le_mul h h
     omega
 
+/-- Exact NOI v1.0 framing bounds for `32 × 32` tiles:
+    - Flat 32-bit directory entry alone: `32 / 1024 = 1 / 32` bpp (`0.03125` bpp).
+    - Directory + 4 byte-aligned streams (worst-case 7-bit pad each): `(32 + 28) / 1024 = 15 / 256 < 1 / 16` bpp.
+    - Directory + 3 byte-aligned streams (RGB8): `(32 + 21) / 1024 = 53 / 1024 < 1 / 16` bpp. -/
+theorem noi_v1_framing_bounds :
+    framingBpp indexBits32 32 = 1 / 32 ∧
+    framingBpp (indexBits32 + 4 * alignBitsByteMax) 32 = 15 / 256 ∧
+    framingBpp (indexBits32 + 4 * alignBitsByteMax) 32 < 1 / 16 ∧
+    framingBpp (indexBits32 + 3 * alignBitsByteMax) 32 < 1 / 16 := by
+  decide +kernel
+
 end NOI.Proofs.Mod2BAndOrthogonalLift
 
 /-! ## 5. Axiom Audit (`#print axioms`) -/
+
+#print axioms NOI.Proofs.Mod2BAndOrthogonalLift.noi_v1_framing_bounds
 
 #print axioms NOI.Proofs.Mod2BAndOrthogonalLift.modPow2_predict_bijective
 #print axioms NOI.Proofs.Mod2BAndOrthogonalLift.sTransform_bijective

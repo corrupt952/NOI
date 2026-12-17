@@ -156,4 +156,64 @@ theorem rbLift_fwd_inv {α β : Type}
       funext i; omega
     rw [ha]
 
+/-- Unsigned stored-residue form matching `noi_encode_block8x8` / `noi_coset_rec` in `include/noi.h`:
+    stores `r_u = (x + 2^(k-1)) % 2^k ∈ [0, 2^k)` and reconstructs `q * 2^k + r_u - 2^(k-1)`. -/
+def centeredDivModUnsigned (k : Nat) (x : Int) : Int × Int :=
+  if k = 0 then
+    (x, 0)
+  else
+    let m := modPow2 k
+    let half := halfPow2 k
+    let shifted := x + half
+    (shifted / m, shifted % m)
+
+def centeredReconstructUnsigned (k : Nat) (qr : Int × Int) : Int :=
+  if k = 0 then
+    qr.1
+  else
+    qr.1 * modPow2 k + qr.2 - halfPow2 k
+
+theorem centered_unsigned_reconstruct_divmod (k : Nat) (x : Int) :
+    centeredReconstructUnsigned k (centeredDivModUnsigned k x) = x := by
+  unfold centeredDivModUnsigned centeredReconstructUnsigned
+  split
+  · rfl
+  · dsimp only
+    have hdiv := Int.ediv_mul_add_emod (x + halfPow2 k) (modPow2 k)
+    have hcomm : (x + halfPow2 k) / modPow2 k * modPow2 k =
+                 modPow2 k * ((x + halfPow2 k) / modPow2 k) := Int.mul_comm _ _
+    omega
+
+theorem centered_unsigned_divmod_reconstruct {k : Nat} (q r_u : Int)
+    (hcanon : (k = 0 ∧ r_u = 0) ∨ (1 ≤ k ∧ 0 ≤ r_u ∧ r_u < modPow2 k)) :
+    centeredDivModUnsigned k (centeredReconstructUnsigned k (q, r_u)) = (q, r_u) := by
+  rcases hcanon with ⟨rfl, rfl⟩ | ⟨hk, hlo, hhi⟩
+  · simp [centeredDivModUnsigned, centeredReconstructUnsigned]
+  · have hk0 : k ≠ 0 := by omega
+    unfold centeredDivModUnsigned centeredReconstructUnsigned
+    simp only [hk0, ↓reduceIte]
+    have hm_pos : 0 < modPow2 k := modPow2_pos k
+    have hshift : q * modPow2 k + r_u - halfPow2 k + halfPow2 k = r_u + modPow2 k * q := by
+      have hcomm : q * modPow2 k = modPow2 k * q := Int.mul_comm _ _
+      omega
+    rw [hshift]
+    have hdiv : (r_u + modPow2 k * q) / modPow2 k = q := by
+      rw [Int.add_mul_ediv_left _ _ (Int.ne_of_gt hm_pos)]
+      rw [Int.ediv_eq_zero_of_lt hlo hhi]
+      omega
+    have hmod : (r_u + modPow2 k * q) % modPow2 k = r_u := by
+      rw [Int.add_mul_emod_self_left]
+      exact Int.emod_eq_of_lt hlo hhi
+    rw [hdiv, hmod]
+
 end NOI.Proofs.CosetNoiseSplit
+
+/-! ## 3. Axiom Audit (`#print axioms`) -/
+
+#print axioms NOI.Proofs.CosetNoiseSplit.centered_reconstruct_divmod
+#print axioms NOI.Proofs.CosetNoiseSplit.centered_residue_bounds
+#print axioms NOI.Proofs.CosetNoiseSplit.centered_divmod_reconstruct
+#print axioms NOI.Proofs.CosetNoiseSplit.centered_unsigned_reconstruct_divmod
+#print axioms NOI.Proofs.CosetNoiseSplit.centered_unsigned_divmod_reconstruct
+#print axioms NOI.Proofs.CosetNoiseSplit.rbLift_inv_fwd
+#print axioms NOI.Proofs.CosetNoiseSplit.rbLift_fwd_inv
