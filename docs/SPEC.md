@@ -8,7 +8,7 @@
 **NOI** (`.noi`, magic `"NOI1"`) is a minimal, zero-dependency lossless image format designed for specification simplicity, fast pure-C encoding/decoding without manual SIMD, and $O(1)$ arbitrary rectangular cropping.
 
 - **Independent `32 × 32` Tiles**: Every image is tiled into `32 × 32` blocks with edge-replication padding for arbitrary dimensions (`1 × 1` to `65535 × 65535`).
-- **Fixed Orthogonal Color Transform**: `RGB8` / `RGBA8` tiles use exact integer `YCoCg-3` ($\Delta = 0$) with zero bit-width overflow.
+- **Fixed Orthogonal Color Transform**: `RGB8` / `RGBA8` tiles use exact integer `YCoCg-3` ($\Delta = 0$): luma `Y` stays within unsigned 8-bit (`uint8_t`), while signed 9-bit chroma `Co`/`Cg` (`[-255, 255]`) are held in `int16_t`.
 - **Causal Prediction + Centered Coset Split**: `MED` (Median Edge Detector) with $\mathrm{Mod}\text{-}2^B$ modular residual wrapping, followed by `8 × 8` block-adaptive Centered Coset Split and a static 512-byte L1 prefix ROM (no rANS, FSE, Huffman, Golomb-Rice, or LZ77).
 
 ### Supported Pixel Formats
@@ -24,7 +24,7 @@
 
 ## 2. Container Layout
 
-All multi-byte integers are **little-endian**.
+All multi-byte integers are **little-endian**. All bitstreams are **LSB-first** within each byte/word.
 
 ```text
 +---------------------------------------------------------------+
@@ -66,15 +66,16 @@ Boundary tiles use edge-replication padding (right edge replicated horizontally,
   - `Gray16`: value in bits `15..0`.
   - `RGB8`: `(R << 16) | (G << 8) | B` in bits `23..0`.
   - `RGBA8`: if bit 30 (`0x40000000`) is `1`, uniform transparent (`A = 0`) with RGB in bits `23..0`; otherwise uniform opaque (`A = 255`) with RGB in bits `23..0`.
-- **Bit 31 (`0x80000000`) = `0`**: **Payload Tile**; bits `30..0` give the byte offset relative to the start of the Tile Payloads section (`16 + 4 * n_tiles`).
+- **Bit 31 (`0x80000000`) = `0`**: **Payload Tile**; bits `30..0` give the 31-bit byte offset relative to the start of the Tile Payloads section (`16 + 4 * n_tiles`). Total tile payloads are therefore bounded by `2 GiB` (`0x7FFFFFFF` bytes); `noi_encode` returns `0` if a tile offset would exceed this limit.
 
 ### 2.3 Tile Payload Structure
 
-- **`Gray8` / `Gray16`**: Single plane encoded with MED + $\mathrm{Mod}\text{-}2^B$ wrap + `8 × 8` Centered Coset Split.
-- **`RGB8`**: `YCoCg-3` transform followed by 3 sequential planes (`Y`, `Co`, `Cg`).
+- **`Gray8`**: `uint8_t anchor` (`tile[0][0]`), followed by a 4-stream plane (`uint16_t len0, len1, len2` + 4 byte-aligned bitstreams of 4 `8 × 8` blocks each).
+- **`Gray16`**: `uint16_t anchor` (`tile[0][0]`), followed by a 4-stream plane (`uint16_t len0, len1, len2` + 4 byte-aligned bitstreams of 4 `8 × 8` blocks each).
+- **`RGB8`**: `YCoCg-3` transform followed by 5-byte anchors (`uint8_t Y`, `int16_t Co`, `int16_t Cg`), 4-byte stream lengths (`uint16_t len_Y`, `uint16_t len_Co`), and 3 sequential single-stream planes (`Y`, `Co`, `Cg`, 16 `8 × 8` blocks each).
 - **`RGBA8`**: Starts with a 1-byte alpha mode tag (tags `> 0x03` are invalid and rejected with `-8`):
   - `0x00` (`NOI_RGBA_OPAQUE`): All `A == 255`; followed by `RGB8` tile body.
-  - `0x01` (`NOI_RGBA_VAR_A`): Variable alpha; followed by 6-byte anchors (`Y`, `Co`, `Cg`, `A`), 6-byte stream lengths (`len_Y`, `len_Co`, `len_Cg`), and 4 sequential single-stream planes in order `Y`, `Co`, `Cg`, then `A`.
+  - `0x01` (`NOI_RGBA_VAR_A`): Variable alpha; followed by 6-byte anchors (`uint8_t Y`, `int16_t Co`, `int16_t Cg`, `uint8_t A`), 6-byte stream lengths (`uint16_t len_Y, len_Co, len_Cg`), and 4 sequential single-stream planes in order `Y`, `Co`, `Cg`, then `A`.
   - `0x02` (`NOI_RGBA_CONST_A`): Constant alpha `A_const`; followed by 1 byte `A_const`, then `RGB8` tile body.
   - `0x03` (`NOI_RGBA_SOLID_A`): Uniform `(R, G, B, A)` tile with `A ∉ {0, 255}`; followed by 4 bytes `[R, G, B, A]`.
 
@@ -82,9 +83,12 @@ Boundary tiles use edge-replication padding (right edge replicated horizontally,
 
 ## 3. Plane Coding (`MED` + `8 × 8` Centered Coset Split)
 
-1. **MED Prediction (`Mod-2^B`)**: Each `32 × 32` plane is predicted causally using Median Edge Detector (`W`, `N`, `NW`) with modular wrap into signed centered residuals.
-2. **16 Sub-blocks (`8 × 8`)**: For each `8 × 8` block (`64` residuals), a shift `s` splits each residual into `q = (r + half) >> s` and an `s`-bit centered coset remainder `rem`.
-3. **Static L1 Prefix ROM**: Non-zero quotient magnitudes are coded using a fixed 4-context prefix table (512-byte decode LUT) without adaptive entropy state.
+1. **MED Prediction (`Mod-2^B`)**: Each `32 × 32` plane is predicted causally using Median Edge Detector (`W`, `N`, `NW`); `Gray8`/`Y`/`A` wrap modulo $2^8$ into `int8_t`, `Gray16` wraps modulo $2^{16}$ into `int16_t`, and `Co`/`Cg` store signed `int16_t` residuals.
+2. **16 Sub-blocks (`8 × 8`)**: Each `8 × 8` block (`64` residuals) begins with an LSB-first mode tag:
+   - `0` (1 bit): All-zero block (`64` zeros, no further bits).
+   - `11` (`0x3`, 2 bits): Sparse block (`1..8` non-zero residuals); followed by 3-bit `(nz_cnt - 1)`, then `nz_cnt` pairs of 6-bit position and Exp-Golomb-0 coded `(zigzag(r) - 1)`.
+   - `10` (`0x1`, 2 bits LSB-first): Dense coset block; followed by 6-bit header `(ctx << 4) | s_B` (`ctx ∈ [0, 3]`, `s_B ∈ [0, 14]`). Each residual `x` is split via `sh = x + half` (`half = 2^(s_B - 1)` for `s_B > 0`), unsigned stored coset `rem_u = sh & ((1 << s_B) - 1)` (`rem_u = rem + half ∈ [0, 2^s_B)`), and quotient `q = (sh - rem_u) >> s_B`, reconstructed as `(q << s_B) + rem_u - half`.
+3. **Static L1 Prefix ROM**: All quotients (including `0`) are ZigZag-mapped to unsigned `u` and coded using a fixed 4-context prefix table (`u < 15`, 512-byte decode LUT) or escape code (`u == 15` + Exp-Golomb-0 of `u - 15`), followed by `s_B` raw bits of `rem_u`.
 
 ---
 

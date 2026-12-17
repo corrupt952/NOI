@@ -862,11 +862,11 @@ static inline void noi_fill_solid_tile(uint8_t fmt, uint32_t entry, void *dst, u
         uint8_t *out = (uint8_t *)dst;
         for (int y = 0; y < y_lim; y++) memset(out + (size_t)y * (size_t)stride_px, (uint8_t)(entry & 0xFFu), (size_t)x_lim);
     } else if (fmt == NOI_FMT_GRAY16) {
-        uint16_t *out = (uint16_t *)dst;
+        uint8_t *out = (uint8_t *)dst;
         uint16_t v = (uint16_t)(entry & 0xFFFFu);
         for (int y = 0; y < y_lim; y++) {
-            uint16_t *row = out + (size_t)y * (size_t)stride_px;
-            for (int x = 0; x < x_lim; x++) row[x] = v;
+            uint8_t *row = out + (size_t)y * (size_t)stride_px * 2u;
+            for (int x = 0; x < x_lim; x++) noi_put_u16(row + (size_t)x * 2u, v);
         }
     } else if (fmt == NOI_FMT_RGB8) {
         noi_fill_solid_color((uint8_t *)dst, stride_px, 3, x_lim, y_lim,
@@ -910,11 +910,11 @@ static void noi_decode_tile_data(uint8_t fmt, const uint8_t *tsrc,
         return;
     }
     if (fmt == NOI_FMT_GRAY16) {
-        uint16_t *out = (uint16_t *)dst;
+        uint8_t *out = (uint8_t *)dst;
         uint16_t tile[32][32]; int16_t blks[16][64];
         noi_decode_plane_4stream(tsrc + 2, blks);
         noi_med_inv_u16(noi_get_u16(tsrc), blks, tile);
-        for (int y = 0; y < y_lim; y++) memcpy(out + (size_t)y * (size_t)stride_px, tile[y], (size_t)x_lim * sizeof(uint16_t));
+        for (int y = 0; y < y_lim; y++) memcpy(out + (size_t)y * (size_t)stride_px * 2u, tile[y], (size_t)x_lim * sizeof(uint16_t));
         return;
     }
     uint8_t *out = (uint8_t *)dst;
